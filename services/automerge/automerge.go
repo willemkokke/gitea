@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"gitea.dev/models/db"
 	git_model "gitea.dev/models/git"
@@ -22,11 +23,19 @@ import (
 	"gitea.dev/modules/log"
 	"gitea.dev/modules/process"
 	"gitea.dev/modules/queue"
+	"gitea.dev/modules/timeutil"
 	"gitea.dev/services/automergequeue"
 	notify_service "gitea.dev/services/notify"
 	pull_service "gitea.dev/services/pull"
 	repo_service "gitea.dev/services/repository"
 )
+
+const (
+	autoMergeMaxTries       = 5
+	recentScheduledMergeAge = 3 * 24 * time.Hour
+)
+
+var autoMergeRetryDelay = 30 * time.Second
 
 // Init runs the task queue to that handles auto merges
 func Init() error {
@@ -37,7 +46,20 @@ func Init() error {
 		return errors.New("unable to create pr_auto_merge queue")
 	}
 	go graceful.GetManager().RunWithCancel(automergequeue.AutoMergeQueue)
+	go populateScheduledMerges(graceful.GetManager().ShutdownContext())
 	return nil
+}
+
+// populateScheduledMerges re-queues the recent scheduled merges, an evaluation can be lost when the server stops
+func populateScheduledMerges(ctx context.Context) {
+	scheduledPRMs, err := pull_model.GetRecentScheduledMerges(ctx, timeutil.TimeStampNow().AddDuration(-recentScheduledMergeAge))
+	if err != nil {
+		log.Error("GetRecentScheduledMerges: %v", err)
+		return
+	}
+	for _, scheduledPRM := range scheduledPRMs {
+		automergequeue.AddToQueue(ctx, scheduledPRM.PullID)
+	}
 }
 
 func handler(items ...automergequeue.Item) []automergequeue.Item {
@@ -66,7 +88,7 @@ func ScheduleAutoMerge(ctx context.Context, doer *user_model.User, pull *issues_
 	scheduled = err == nil
 	if scheduled {
 		log.Trace("Pull request [%d] scheduled for auto merge with style [%s] and message [%s]", pull.ID, style, message)
-		automergequeue.StartPRCheckAndAutoMerge(pull)
+		automergequeue.StartPRCheckAndAutoMerge(ctx, pull)
 	}
 	return scheduled, err
 }
@@ -104,7 +126,7 @@ func handleRepoCommitAutoMerge(repoID int64, commitID string) {
 	}
 
 	for _, pr := range pulls {
-		automergequeue.AddToQueue(pr)
+		automergequeue.AddToQueue(ctx, pr.ID)
 	}
 }
 
@@ -158,39 +180,69 @@ func getPullRequestsByHeadSHA(ctx context.Context, sha string, repo *repo_model.
 	return pulls, nil
 }
 
-// handlePullRequestAutoMerge merge the pull request if all checks are successful
 func handlePullRequestAutoMerge(pullID int64) {
 	ctx, _, finished := process.GetManager().AddContext(graceful.GetManager().HammerContext(),
 		fmt.Sprintf("Handle AutoMerge of PR[%d]", pullID))
 	defer finished()
 
+	exists, scheduledPRM, err := pull_model.GetScheduledMergeByPullID(ctx, pullID)
+	if err != nil {
+		log.Error("GetScheduledMergeByPullID[%d]: %v", pullID, err)
+		return
+	}
+	if !exists || scheduledPRM.TriedCount >= autoMergeMaxTries {
+		return
+	}
+
+	if err := pull_model.MarkScheduledMergeTried(ctx, pullID); err != nil {
+		log.Error("MarkScheduledMergeTried[%d]: %v", pullID, err)
+	}
+
+	evalErr := evaluateScheduledMerge(ctx, pullID, scheduledPRM)
+	if evalErr == nil {
+		if err := pull_model.ClearScheduledMergeFailure(ctx, pullID); err != nil {
+			log.Error("ClearScheduledMergeFailure[%d]: %v", pullID, err)
+		}
+		return
+	}
+
+	failureCount := scheduledPRM.TriedCount + 1
+	if err := pull_model.MarkScheduledMergeFailed(ctx, pullID, evalErr.Error()); err != nil {
+		log.Error("MarkScheduledMergeFailed[%d]: %v", pullID, err)
+	}
+	if failureCount >= autoMergeMaxTries {
+		log.Error("Scheduled auto merge of PR[%d] failed %d times, giving up: %v", pullID, failureCount, evalErr)
+		return
+	}
+	log.Warn("Scheduled auto merge of PR[%d] failed, retrying in %v: %v", pullID, autoMergeRetryDelay, evalErr)
+	time.AfterFunc(autoMergeRetryDelay, func() {
+		automergequeue.Push(automergequeue.Item{PullID: pullID})
+	})
+}
+
+// evaluateScheduledMerge merges the pull request if all checks are successful, a returned error is worth retrying
+func evaluateScheduledMerge(ctx context.Context, pullID int64, scheduledPRM *pull_model.AutoMerge) error {
 	pr, err := issues_model.GetPullRequestByID(ctx, pullID)
 	if err != nil {
-		log.Error("GetPullRequestByID[%d]: %v", pullID, err)
-		return
+		return fmt.Errorf("GetPullRequestByID: %w", err)
 	}
 
-	// Check if there is a scheduled pr in the db
-	exists, scheduledPRM, err := pull_model.GetScheduledMergeByPullID(ctx, pr.ID)
-	if err != nil {
-		log.Error("%-v GetScheduledMergeByPullID: %v", pr, err)
-		return
+	if err := pr.LoadIssue(ctx); err != nil {
+		return fmt.Errorf("LoadIssue: %w", err)
 	}
-	if !exists {
-		return
+	if pr.Issue.IsClosed {
+		return deleteScheduledMerge(ctx, pr, "the pull request is closed")
 	}
 
-	if err = pr.LoadBaseRepo(ctx); err != nil {
-		log.Error("%-v LoadBaseRepo: %v", pr, err)
-		return
+	if err := pr.LoadBaseRepo(ctx); err != nil {
+		return fmt.Errorf("LoadBaseRepo: %w", err)
 	}
 
 	// Get all checks for this pr
 	// We get the latest sha commit hash again to handle the case where the check of a previous push
 	// did not succeed or was not finished yet.
-	if err = pr.LoadHeadRepo(ctx); err != nil {
-		log.Error("%-v LoadHeadRepo: %v", pr, err)
-		return
+	if err := pr.LoadHeadRepo(ctx); err != nil {
+		return fmt.Errorf("LoadHeadRepo: %w", err)
 	}
 
 	switch pr.Flow {
@@ -201,66 +253,68 @@ func handlePullRequestAutoMerge(pullID int64) {
 		}
 		if !headBranchExist {
 			log.Warn("Head branch of auto merge %-v does not exist [HeadRepoID: %d, Branch: %s]", pr, pr.HeadRepoID, pr.HeadBranch)
-			return
+			return nil
 		}
 	case issues_model.PullRequestFlowAGit:
 		headBranchExist := git.IsReferenceExist(ctx, pr.BaseRepo, pr.GetGitHeadRefName())
 		if !headBranchExist {
 			log.Warn("Head branch of auto merge %-v does not exist [HeadRepoID: %d, Branch(Agit): %s]", pr, pr.HeadRepoID, pr.HeadBranch)
-			return
+			return nil
 		}
 	default:
-		log.Error("wrong flow type %d", pr.Flow)
-		return
+		return deleteScheduledMerge(ctx, pr, fmt.Sprintf("wrong flow type %d", pr.Flow))
 	}
 
 	// Check if all checks succeeded
 	pass, err := pull_service.IsPullCommitStatusPass(ctx, pr)
 	if err != nil {
-		log.Error("%-v IsPullCommitStatusPass: %v", pr, err)
-		return
+		return fmt.Errorf("IsPullCommitStatusPass: %w", err)
 	}
 	if !pass {
 		log.Info("Scheduled auto merge %-v has unsuccessful status checks", pr)
-		return
+		return nil
 	}
 
 	// Merge if all checks succeeded
 	doer, err := user_model.GetUserByID(ctx, scheduledPRM.DoerID)
 	if err != nil {
-		log.Error("Unable to get scheduled User[%d]: %v", scheduledPRM.DoerID, err)
-		return
+		return fmt.Errorf("GetUserByID[%d]: %w", scheduledPRM.DoerID, err)
 	}
 
 	perm, err := access_model.GetDoerRepoPermission(ctx, pr.BaseRepo, doer)
 	if err != nil {
-		log.Error("GetDoerRepoPermission %-v: %v", pr.BaseRepo, err)
-		return
+		return fmt.Errorf("GetDoerRepoPermission: %w", err)
 	}
 
 	if err := pull_service.CheckPullMergeable(ctx, doer, &perm, pr, pull_service.MergeCheckTypeGeneral, scheduledPRM.MergeStyle, false); err != nil {
 		if errors.Is(err, pull_service.ErrNotReadyToMerge) {
-			log.Info("%-v was scheduled to automerge by an unauthorized user", pr)
-			return
+			log.Info("Scheduled auto merge %-v is not ready to merge: %v", pr, err)
+			return nil
 		}
-		log.Error("%-v CheckPullMergeable: %v", pr, err)
-		return
+		return fmt.Errorf("CheckPullMergeable: %w", err)
 	}
 
 	if err := pull_service.Merge(ctx, pr, doer, scheduledPRM.MergeStyle, "", scheduledPRM.Message, true); err != nil {
-		log.Error("pull_service.Merge: %v", err)
-		// FIXME: if merge failed, we should display some error message to the pull request page.
-		// The resolution is add a new column on automerge table named `error_message` to store the error message and displayed
-		// on the pull request page. But this should not be finished in a bug fix PR which will be backport to release branch.
-		return
+		// FIXME: the failure is recorded on the automerge record, but it is not displayed on the pull request page
+		return fmt.Errorf("Merge: %w", err)
 	}
 
 	deleteBranchAfterMerge, err := pull_service.ShouldDeleteBranchAfterMerge(ctx, &scheduledPRM.DeleteBranchAfterMerge, pr.BaseRepo, pr)
 	if err != nil {
-		log.Error("ShouldDeleteBranchAfterMerge: %v", err)
-	} else if deleteBranchAfterMerge {
-		if err = repo_service.DeleteBranchAfterMerge(ctx, doer, pr.ID, nil); err != nil {
-			log.Error("DeleteBranchAfterMerge: %v", err)
+		return fmt.Errorf("ShouldDeleteBranchAfterMerge: %w", err)
+	}
+	if deleteBranchAfterMerge {
+		if err := repo_service.DeleteBranchAfterMerge(ctx, doer, pr.ID, nil); err != nil {
+			return fmt.Errorf("DeleteBranchAfterMerge: %w", err)
 		}
 	}
+	return nil
+}
+
+func deleteScheduledMerge(ctx context.Context, pr *issues_model.PullRequest, reason string) error {
+	log.Warn("Scheduled auto merge %-v is removed: %s", pr, reason)
+	if err := pull_model.DeleteScheduledAutoMerge(ctx, pr.ID); err != nil && !db.IsErrNotExist(err) {
+		return fmt.Errorf("DeleteScheduledAutoMerge: %w", err)
+	}
+	return nil
 }

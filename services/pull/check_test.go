@@ -4,6 +4,7 @@
 package pull
 
 import (
+	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -118,8 +119,8 @@ func TestMarkPullRequestAsMergeable(t *testing.T) {
 	}()
 
 	addToQueuePullChan := make(chan int64, 1)
-	defer test.MockVariableValue(&automergequeue.AddToQueue, func(pr *issues_model.PullRequest) {
-		addToQueuePullChan <- pr.ID
+	defer test.MockVariableValue(&automergequeue.AddToQueue, func(ctx context.Context, pullID int64) {
+		addToQueuePullChan <- pullID
 	})()
 	ctx := t.Context()
 	_, _ = db.GetEngine(ctx).ID(2).Update(&issues_model.PullRequest{Status: issues_model.PullRequestStatusChecking})

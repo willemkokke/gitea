@@ -5,6 +5,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -810,8 +811,8 @@ func TestPullAutoMergeAfterCommitStatusSucceed(t *testing.T) {
 
 		oldAutoMergeAddToQueue := automergequeue.AddToQueue
 		addToQueuePullChan := make(chan int64, 1)
-		automergequeue.AddToQueue = func(pr *issues_model.PullRequest) {
-			addToQueuePullChan <- pr.ID
+		automergequeue.AddToQueue = func(ctx context.Context, pullID int64) {
+			addToQueuePullChan <- pullID
 		}
 		// first time insert automerge record, return true
 		scheduled, err := automerge.ScheduleAutoMerge(t.Context(), user1, pr, repo_model.MergeStyleMerge, "auto merge test", false)

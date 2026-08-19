@@ -22,6 +22,9 @@ type AutoMerge struct {
 	MergeStyle             repo_model.MergeStyle `xorm:"varchar(30)"`
 	Message                string                `xorm:"LONGTEXT"`
 	DeleteBranchAfterMerge bool
+	TriedCount             int
+	LastTryTime            timeutil.TimeStamp
+	LastTryFailureMessage  string             `xorm:"TEXT"`
 	CreatedUnix            timeutil.TimeStamp `xorm:"created"`
 }
 
@@ -78,6 +81,40 @@ func GetScheduledMergeByPullID(ctx context.Context, pullID int64) (bool, *AutoMe
 
 	scheduledPRM.DoerID, scheduledPRM.Doer, err = user_model.GetPossibleUserByID(ctx, scheduledPRM.DoerID)
 	return true, scheduledPRM, err
+}
+
+// GetRecentScheduledMerges gets the scheduled merges created after the given time
+func GetRecentScheduledMerges(ctx context.Context, since timeutil.TimeStamp) ([]*AutoMerge, error) {
+	scheduledPRMs := make([]*AutoMerge, 0, 10)
+	return scheduledPRMs, db.GetEngine(ctx).Where("created_unix > ?", since).Find(&scheduledPRMs)
+}
+
+// MarkScheduledMergeTried records that a scheduled merge is being evaluated
+func MarkScheduledMergeTried(ctx context.Context, pullID int64) error {
+	_, err := db.GetEngine(ctx).Where("pull_id = ?", pullID).
+		Cols("last_try_time").Update(&AutoMerge{LastTryTime: timeutil.TimeStampNow()})
+	return err
+}
+
+// ClearScheduledMergeFailure clears the recorded failure of a scheduled merge that was evaluated without error
+func ClearScheduledMergeFailure(ctx context.Context, pullID int64) error {
+	_, err := db.GetEngine(ctx).Where("pull_id = ? AND last_try_failure_message != ''", pullID).
+		Cols("last_try_failure_message").Update(&AutoMerge{LastTryFailureMessage: ""})
+	return err
+}
+
+// MarkScheduledMergeFailed counts a failed evaluation of a scheduled merge
+func MarkScheduledMergeFailed(ctx context.Context, pullID int64, message string) error {
+	_, err := db.GetEngine(ctx).Where("pull_id = ?", pullID).Incr("tried_count").
+		Cols("last_try_failure_message").Update(&AutoMerge{LastTryFailureMessage: message})
+	return err
+}
+
+// ResetScheduledMergeTriedCount clears the failure count of a scheduled merge
+func ResetScheduledMergeTriedCount(ctx context.Context, pullID int64) error {
+	_, err := db.GetEngine(ctx).Where("pull_id = ? AND tried_count > 0", pullID).
+		Cols("tried_count").Update(&AutoMerge{TriedCount: 0})
+	return err
 }
 
 // DeleteScheduledAutoMerge delete a scheduled pull request
