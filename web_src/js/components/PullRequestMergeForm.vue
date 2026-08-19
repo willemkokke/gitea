@@ -104,6 +104,8 @@ function clearMergeMessage() {
   <div>
     <!-- eslint-disable-next-line vue/no-v-html -->
     <div v-if="mergeForm.hasPendingPullRequestMerge" v-html="mergeForm.hasPendingPullRequestMergeTip" class="ui info message"/>
+    <!-- eslint-disable-next-line vue/no-v-html -->
+    <div v-if="mergeForm.pendingPullRequestMergeFailureTip" v-html="mergeForm.pendingPullRequestMergeFailureTip" class="ui warning message"/>
 
     <!-- another similar form is in pull.tmpl (manual merge)-->
     <form class="ui form form-fetch-action" v-if="showActionForm" :action="mergeForm.baseLink+'/merge'" method="post">

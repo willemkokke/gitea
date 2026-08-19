@@ -31,7 +31,9 @@ import (
 )
 
 const (
-	autoMergeMaxTries       = 5
+	// MaxTries is the number of failed evaluations after which a scheduled merge stops being retried
+	MaxTries = 5
+
 	recentScheduledMergeAge = 3 * 24 * time.Hour
 )
 
@@ -190,7 +192,7 @@ func handlePullRequestAutoMerge(pullID int64) {
 		log.Error("GetScheduledMergeByPullID[%d]: %v", pullID, err)
 		return
 	}
-	if !exists || scheduledPRM.TriedCount >= autoMergeMaxTries {
+	if !exists || scheduledPRM.TriedCount >= MaxTries {
 		return
 	}
 
@@ -210,7 +212,7 @@ func handlePullRequestAutoMerge(pullID int64) {
 	if err := pull_model.MarkScheduledMergeFailed(ctx, pullID, evalErr.Error()); err != nil {
 		log.Error("MarkScheduledMergeFailed[%d]: %v", pullID, err)
 	}
-	if failureCount >= autoMergeMaxTries {
+	if failureCount >= MaxTries {
 		log.Error("Scheduled auto merge of PR[%d] failed %d times, giving up: %v", pullID, failureCount, evalErr)
 		return
 	}
@@ -295,7 +297,6 @@ func evaluateScheduledMerge(ctx context.Context, pullID int64, scheduledPRM *pul
 	}
 
 	if err := pull_service.Merge(ctx, pr, doer, scheduledPRM.MergeStyle, "", scheduledPRM.Message, true); err != nil {
-		// FIXME: the failure is recorded on the automerge record, but it is not displayed on the pull request page
 		return fmt.Errorf("Merge: %w", err)
 	}
 

@@ -941,6 +941,44 @@ func TestPullAutoMergeAfterCommitStatusSucceedAndApproval(t *testing.T) {
 	})
 }
 
+func TestPullAutoMergeShowsLastFailure(t *testing.T) {
+	onGiteaRun(t, func(t *testing.T, u *url.URL) {
+		session := loginUser(t, "user2")
+		user2 := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+		pr := unittest.AssertExistsAndLoadBean(t, &issues_model.PullRequest{ID: 2})
+		require.NoError(t, pull_model.ScheduleAutoMerge(t.Context(), user2, pr.ID, repo_model.MergeStyleMerge, "", false))
+		defer func() {
+			require.NoError(t, pull_model.DeleteScheduledAutoMerge(t.Context(), pr.ID))
+		}()
+
+		failureTip := func() string {
+			resp := session.MakeRequest(t, NewRequest(t, "GET", "/user2/repo1/pulls/3"), http.StatusOK)
+			mergeFormProps, exists := NewHTMLParser(t, resp.Body).doc.Find("#pull-request-merge-form").Attr("data-merge-form-props")
+			require.True(t, exists)
+			var mergeForm map[string]any
+			require.NoError(t, json.Unmarshal([]byte(mergeFormProps), &mergeForm))
+			tip, _ := mergeForm["pendingPullRequestMergeFailureTip"].(string)
+			return tip
+		}
+
+		assert.Empty(t, failureTip())
+
+		fail := func() {
+			require.NoError(t, pull_model.MarkScheduledMergeTried(t.Context(), pr.ID))
+			require.NoError(t, pull_model.MarkScheduledMergeFailed(t.Context(), pr.ID, "IsPullCommitStatusPass: <boom>"))
+		}
+
+		fail()
+		assert.Contains(t, failureTip(), "The last auto merge attempt failed")
+		assert.Contains(t, failureTip(), "IsPullCommitStatusPass: &lt;boom&gt;")
+
+		for range automerge.MaxTries - 1 {
+			fail()
+		}
+		assert.Contains(t, failureTip(), fmt.Sprintf("Auto merge stopped after %d failed attempts", automerge.MaxTries))
+	})
+}
+
 func TestPullAutoMergeAfterCommitStatusSucceedAndApprovalForAgitFlow(t *testing.T) {
 	onGiteaRun(t, func(t *testing.T, u *url.URL) {
 		// create a pull request

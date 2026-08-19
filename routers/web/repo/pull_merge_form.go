@@ -15,6 +15,7 @@ import (
 	"gitea.dev/modules/svg"
 	"gitea.dev/modules/templates"
 	"gitea.dev/modules/util"
+	"gitea.dev/services/automerge"
 	"gitea.dev/services/context"
 	pull_service "gitea.dev/services/pull"
 )
@@ -58,10 +59,19 @@ func (prInfo *pullRequestViewInfo) prepareMergeBoxFormProps(ctx *context.Context
 		return
 	}
 
-	var hasPendingPullRequestMergeTip template.HTML
+	var hasPendingPullRequestMergeTip, pendingPullRequestMergeFailureTip template.HTML
 	if hasPendingPullRequestMerge {
 		createdPRMergeStr := templates.TimeSince(pendingPullRequestMerge.CreatedUnix)
 		hasPendingPullRequestMergeTip = ctx.Locale.Tr("repo.pulls.auto_merge_has_pending_schedule", pendingPullRequestMerge.Doer.Name, createdPRMergeStr)
+
+		if pendingPullRequestMerge.LastTryFailureMessage != "" {
+			lastTryStr := templates.TimeSince(pendingPullRequestMerge.LastTryTime)
+			if pendingPullRequestMerge.TriedCount >= automerge.MaxTries {
+				pendingPullRequestMergeFailureTip = ctx.Locale.Tr("repo.pulls.auto_merge_stopped_after_failures", pendingPullRequestMerge.TriedCount, lastTryStr, pendingPullRequestMerge.LastTryFailureMessage)
+			} else {
+				pendingPullRequestMergeFailureTip = ctx.Locale.Tr("repo.pulls.auto_merge_last_try_failed", lastTryStr, pendingPullRequestMerge.LastTryFailureMessage)
+			}
+		}
 	}
 
 	var defaultMergeTitle, defaultMergeBody string
@@ -105,8 +115,9 @@ func (prInfo *pullRequestViewInfo) prepareMergeBoxFormProps(ctx *context.Context
 		"mergeMessageFieldPlaceHolder":  ctx.Locale.Tr("repo.editor.commit_message_desc"),
 		"defaultMergeMessage":           defaultMergeBody,
 
-		"hasPendingPullRequestMerge":    hasPendingPullRequestMerge,
-		"hasPendingPullRequestMergeTip": hasPendingPullRequestMergeTip,
+		"hasPendingPullRequestMerge":        hasPendingPullRequestMerge,
+		"hasPendingPullRequestMergeTip":     hasPendingPullRequestMergeTip,
+		"pendingPullRequestMergeFailureTip": pendingPullRequestMergeFailureTip,
 	}
 
 	// if this pr can be merged now, then hide the auto merge

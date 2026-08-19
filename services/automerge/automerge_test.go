@@ -85,11 +85,11 @@ func TestScheduledMergeFailureIsRetried(t *testing.T) {
 		return assert.NoError(t, err) && queued
 	}, time.Second, 10*time.Millisecond)
 
-	for range autoMergeMaxTries {
+	for range MaxTries {
 		handlePullRequestAutoMerge(pullID)
 	}
 	scheduledPRM = unittest.AssertExistsAndLoadBean(t, &pull_model.AutoMerge{PullID: pullID})
-	assert.Equal(t, autoMergeMaxTries, scheduledPRM.TriedCount)
+	assert.Equal(t, MaxTries, scheduledPRM.TriedCount)
 }
 
 func TestScheduledMergeOfClosedPullRequest(t *testing.T) {
